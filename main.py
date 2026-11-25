@@ -75,6 +75,7 @@ ENABLE_LINK_DEDUP = DEDUP_CONFIG.get('enable_link_dedup', True)
 ENABLE_INSTITUTION_DEDUP = DEDUP_CONFIG.get('enable_institution_dedup', False)
 ENABLE_TITLE_DEDUP = DEDUP_CONFIG.get('enable_title_dedup', True)
 SHOW_DUPLICATE_EXAMPLES = max(0, int(DEDUP_CONFIG.get('show_duplicate_examples', 3)))
+DEBUG_MODE = bool(config.get('dialogue_mode',{}).get('ai_config',{}).get('debug_mode',True))
 
 def extract_institution_key(url: str) -> str:
     """
@@ -173,8 +174,8 @@ def is_ai_refusal_response(message):
     if not text:
         return False
     patterns = (
-        r'^(?:抱歉[，,。！! ]*)?(?:我)?(?:不能|无法|不可以|拒绝)(?:直接)?(?:帮助|协助|生成|提供|满足|执行)',
-        r'^(?:I\\s+)?(?:cannot|can\'t|won\'t)\\s+(?:help|assist|generate|provide)',
+        r'^(?:抱歉[，,。！! ]*)?(?:我)?(?:不能|无法|不可以|拒绝)(?:直接)?(?:帮|协助|生成|提供|满足|执行)',
+        r'^(?:I\s+)?(?:cannot|can\'t|won\'t)\s+(?:help|assist|generate|provide)',
         r'^作为(?:一个)?AI(?:助手)?[，,:：]',
     )
     return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
@@ -271,7 +272,7 @@ def generate_ai_message(config, full_context):
 
         if is_ai_refusal_response(generated_message):
             logger.warning("AI 返回拒绝/安全说明，已拦截，不会作为咨询消息使用")
-            logger.debug("被拦截的 AI 回复：%s", generated_message)
+            logger.warning("被拦截的 AI 回复：%s", generated_message)
             return None
 
         return generated_message
@@ -315,7 +316,7 @@ def generate_message(config, full_context):
         f"您好，{institution}的相关服务/就诊安排想咨询一下。"
         f"{name_part}联系电话：{TEL_NUMBER}。"
         "如方便，请通过电话联系；也可以直接在此回复。"
-    )"
+    )
 
 def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
     """
@@ -355,8 +356,7 @@ def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
         # 将上下文信息整合
         full_context = {'title': tab_title, 'context': context}
 
-        dialogue_config = config.get('dialogue_mode', {})
-        if dialogue_config.get('debug_mode', False):
+        if DEBUG_MODE:
             start_gen_time = time.time()
             preview_message = generate_message(config, full_context)
             elapsed = time.time() - start_gen_time
@@ -365,7 +365,7 @@ def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
                     "[AI 调试模式] 仅预览，不会填写网页或发送消息 | 标题:%s | 耗时:%.2fs",
                     tab_title, elapsed
                 )
-                print(f"\\n===== AI 调试预览：{tab_title} =====\\n{preview_message}\\n")
+                print(f"\n===== AI 调试预览：{tab_title} =====\n{preview_message}\n")
             else:
                 logger.warning(
                     "[AI 调试模式] 未生成可用消息（接口失败或回复被拦截），本页面不发送 | 标题:%s",
@@ -448,7 +448,8 @@ def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
     finally:
         if tab:
             time.sleep(2)  # 增加延迟，确保消息发送成功
-            page.close_tabs(tabs_or_ids=tab)
+            # page.close_tabs(tabs_or_ids=tab)
+            tab.close()
             if tab_title and sent_message:
                 success_counter.update([tab_title])
                 logger.info(f"已留言, {len(success_counter)}/{total_len}, 标题:{tab_title}, url: {url}\n")
@@ -534,14 +535,13 @@ def iterate_api(file_path):
                 if not url:
                     continue
 
-                debug_mode = bool(config.get('dialogue_mode', {}).get('debug_mode', False))
-                if not debug_mode and url not in visited_urls:
+                if not DEBUG_MODE and url not in visited_urls:
                     vf.write(url + '\n')
                     vf.flush()
                     visited_urls.add(url)
 
                 process_tab(page, url, success_counter, total_len)
-                if debug_mode:
+                if DEBUG_MODE:
                     # 调试模式默认只检查一个页面，避免误触发大量 API 请求。
                     break
 
