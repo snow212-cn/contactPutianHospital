@@ -203,16 +203,10 @@ def generate_ai_message(config, full_context):
             hospital_name=hospital_name,
             chat_context=context_str
         )
-        # 某些 OpenAI 兼容网关不接受布尔值形式的 reasoning 参数。
-        request_params = dict(ai_config.get('request_params') or {})
-        if 'reasoning' in request_params:
-            logger.warning("已忽略不兼容的 request_params.reasoning 配置项")
-            request_params.pop('reasoning', None)
-
         payload = {
             "model": ai_config['model'],
             "messages": [{"role": "user", "content": content}],
-            **request_params
+            **ai_config['request_params']
         }
 
         # 发送 API 请求（增加连接与读取超时，避免长时间阻塞）
@@ -297,26 +291,19 @@ def generate_message(config, full_context):
     :param context: 含机构标题和可能的上下文信息
     :return: 生成的消息字符串
     """
-    dialogue_config = config.get('dialogue_mode', {})
-    dialogue_mode = dialogue_config.get('mode', 'ai')
-
-    # AI 模式下，接口失败或模型拒绝时直接停止，不回退到旧模板。
-    if dialogue_mode == 'ai':
-        return generate_ai_message(config, full_context)
-
-    if dialogue_mode == 'hybrid' and random.random() < 0.5:
-        return generate_ai_message(config, full_context)
-
-    # 模板模式使用中性表述，不编造病情、亲属关系或紧急情况。
-    hospital_name = (full_context.get('title') or '').strip()
-    institution = f"关于贵机构（{hospital_name}）" if hospital_name else "关于贵机构"
-    contact_name = TEL_NAME.strip() if isinstance(TEL_NAME, str) else ''
-    name_part = f"联系人：{contact_name}；" if contact_name else ""
-    return (
-        f"您好，{institution}的相关服务/就诊安排想咨询一下。"
-        f"{name_part}联系电话：{TEL_NUMBER}。"
-        "如方便，请通过电话联系；也可以直接在此回复。"
-    )
+    dialogue_mode = config['dialogue_mode']['mode']
+    if dialogue_mode == 'ai' or (dialogue_mode == 'hybrid' and random.random() < 0.5):
+        ai_message = generate_ai_message(config, full_context)
+        if ai_message: return ai_message
+    # 默认或降级到模板模式
+    title = random.choice(titles)            # 随机选择一条打招呼用语模板
+    relative = random.choice(relatives)
+    situation = random.choice(situations)
+    contact_method_template = random.choice(contact_methods)
+    contact_method = contact_method_template.replace("{number}", TEL_NUMBER) # 替换模板中的 {number} 为实际的电话号码 TEL_NUMBER
+    greeting = random.choice(greetings)            # 随机选择一个打招呼方式
+    
+    return f"{greeting}{title}，{relative}{TEL_NAME}{situation}，{contact_method}。"
 
 def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
     """
