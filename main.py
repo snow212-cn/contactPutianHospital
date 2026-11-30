@@ -441,6 +441,85 @@ def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
                 success_counter.update([tab_title])
                 logger.info(f"已留言, {len(success_counter)}/{total_len}, 标题:{tab_title}, url: {url}\n")
 
+def connect_or_launch_browser():
+    """
+    优先通过 Edge 的 DevToolsActivePort 接管已启动的浏览器；
+    接管不可用时，按原有配置启动一个新的浏览器实例。
+    """
+    chrome_config = config.get('browser', {}).get('chrome_options', {})
+    user_data_dir = chrome_config.get('user_data_dir')
+    default_port = 9222
+
+    # Edge/Chromium 在用户数据目录下写入的调试端口文件，
+    # 第一行是端口，第二行是 /devtools/browser/... WebSocket 路径。
+    if user_data_dir:
+        active_port_file = os.path.join(
+            os.path.expandvars(os.path.expanduser(user_data_dir)),
+            'DevToolsActivePort'
+        )
+        try:
+            with open(active_port_file, 'r', encoding='utf-8') as active_file:
+                active_lines = [line.strip() for line in active_file if line.strip()]
+
+            if len(active_lines) >= 2:
+                active_port = int(active_lines[0])
+                websocket_path = active_lines[1]
+                if websocket_path.startswith('/devtools/browser/'):
+                    websocket_url = f'ws://127.0.0.1:{active_port}{websocket_path}'
+                    page = ChromiumPage(addr_or_opts=websocket_url)
+                    _ = page.title
+                    logger.info(
+                        "成功通过 DevToolsActivePort 接管已启动的浏览器 (%s)",
+                        websocket_url
+                    )
+                    return page
+                logger.warning(
+                    "DevToolsActivePort 中的 WebSocket 路径格式不正确：%s",
+                    websocket_path
+                )
+            else:
+                logger.warning(
+                    "DevToolsActivePort 文件内容不完整：%s",
+                    active_port_file
+                )
+        except FileNotFoundError:
+            logger.info("未找到 DevToolsActivePort 文件：%s", active_port_file)
+        except (OSError, ValueError, Exception) as e:
+            logger.warning("通过 DevToolsActivePort 接管浏览器失败：%s", e)
+
+    # 兼容标准 DevTools HTTP 接口可用、但没有 DevToolsActivePort 文件的情况。
+    try:
+        response = requests.get(
+            f'http://127.0.0.1:{default_port}/json/version',
+            timeout=(2, 3),
+            proxies={"http": "", "https": ""}
+        )
+        response.raise_for_status()
+        websocket_url = response.json().get('webSocketDebuggerUrl')
+        if websocket_url:
+            page = ChromiumPage(addr_or_opts=websocket_url)
+            _ = page.title
+            logger.info(
+                "成功通过 DevTools HTTP 接口接管已启动的浏览器 (%s)",
+                websocket_url
+            )
+            return page
+        logger.warning("DevTools 接口响应中没有 webSocketDebuggerUrl")
+    except Exception as e:
+        logger.info(
+            "未能通过标准 DevTools 接口接管浏览器 (127.0.0.1:%s)：%s",
+            default_port, e
+        )
+
+    # 保留原有回退意图：连接现有浏览器失败后，启动一个新实例。
+    # auto_port 的作用仅限于这个新实例，不参与上面的接管过程。
+    logger.info("现有浏览器接管失败，按原配置启动新的 Edge 实例...")
+    page = ChromiumPage(addr_or_opts=co)
+    _ = page.title
+    logger.info("已启动并连接新的 Edge 实例")
+    return page
+
+
 def iterate_api(file_path):
     """
     迭代处理API函数
@@ -452,15 +531,7 @@ def iterate_api(file_path):
     :param file_path: API文件路径
     """
 
-    # 尝试接管已启动的浏览器（端口9222），若失败则启动新浏览器实例
-    try:
-        page = ChromiumPage(addr_or_opts='127.0.0.1:9222')
-        # 简单验证连接状态（获取当前URL或标题，若未连接成功通常会抛出异常）
-        _ = page.title
-        logger.info("成功接管已启动的浏览器 (127.0.0.1:9222)")
-    except Exception as e:
-        logger.info(f"未检测到已启动的浏览器 (127.0.0.1:9222)，正在启动新实例... ({e})")
-        page = ChromiumPage(addr_or_opts=co)
+    page = connect_or_launch_browser()
 
     try:
         page.get(BAIDU_URL)
