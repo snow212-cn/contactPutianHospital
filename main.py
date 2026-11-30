@@ -484,7 +484,7 @@ def connect_or_launch_browser():
                 )
         except FileNotFoundError:
             logger.info("未找到 DevToolsActivePort 文件：%s", active_port_file)
-        except (OSError, ValueError, Exception) as e:
+        except Exception as e:
             logger.warning("通过 DevToolsActivePort 接管浏览器失败：%s", e)
 
     # 兼容标准 DevTools HTTP 接口可用、但没有 DevToolsActivePort 文件的情况。
