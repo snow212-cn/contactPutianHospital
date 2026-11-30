@@ -4,7 +4,7 @@ from collections import Counter
 from urllib.parse import urlparse, parse_qs
 from fake_useragent import UserAgent
 from concurrent.futures import ThreadPoolExecutor
-from DrissionPage import ChromiumPage, ChromiumOptions
+from DrissionPage import Chromium, ChromiumOptions
 
 try:
     import msvcrt  # Windows: 用于无回车按键检测（按 q 退出）
@@ -305,7 +305,7 @@ def generate_message(config, full_context):
     
     return f"{greeting}{title}，{relative}{TEL_NAME}{situation}，{contact_method}。"
 
-def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
+def process_tab(browser:Chromium, url:str, success_counter:Counter, total_len):
     """
     处理网页标签函数，增加上下文检测逻辑
     :param page: ChromiumPage对象，用于管理和操作浏览器标签页
@@ -322,7 +322,7 @@ def process_tab(page:ChromiumPage, url:str, success_counter:Counter, total_len):
         # tid = page.new_tab(url)
         # tab = page.get_tab(tid)
         url = url.strip()
-        tab = page.new_tab(url)
+        tab = browser.new_tab(url)
         tab.wait.load_start(timeout=5)
         if STOP_EVENT.is_set():
             return
@@ -466,13 +466,13 @@ def connect_or_launch_browser():
                 websocket_path = active_lines[1]
                 if websocket_path.startswith('/devtools/browser/'):
                     websocket_url = f'ws://127.0.0.1:{active_port}{websocket_path}'
-                    page = ChromiumPage(addr_or_opts=websocket_url)
-                    _ = page.title
+                    browser = Chromium(addr_or_opts=websocket_url)
+                    _ = browser.latest_tab.title
                     logger.info(
                         "成功通过 DevToolsActivePort 接管已启动的浏览器 (%s)",
                         websocket_url
                     )
-                    return page
+                    return browser
                 logger.warning(
                     "DevToolsActivePort 中的 WebSocket 路径格式不正确：%s",
                     websocket_path
@@ -497,13 +497,13 @@ def connect_or_launch_browser():
         response.raise_for_status()
         websocket_url = response.json().get('webSocketDebuggerUrl')
         if websocket_url:
-            page = ChromiumPage(addr_or_opts=websocket_url)
-            _ = page.title
+            browser = Chromium(addr_or_opts=websocket_url)
+            _ = browser.latest_tab.title
             logger.info(
                 "成功通过 DevTools HTTP 接口接管已启动的浏览器 (%s)",
                 websocket_url
             )
-            return page
+            return browser
         logger.warning("DevTools 接口响应中没有 webSocketDebuggerUrl")
     except Exception as e:
         logger.info(
@@ -514,10 +514,10 @@ def connect_or_launch_browser():
     # 保留原有回退意图：连接现有浏览器失败后，启动一个新实例。
     # auto_port 的作用仅限于这个新实例，不参与上面的接管过程。
     logger.info("现有浏览器接管失败，按原配置启动新的 Edge 实例...")
-    page = ChromiumPage(addr_or_opts=co)
-    _ = page.title
+    browser = Chromium(addr_or_opts=co)
+    _ = browser.latest_tab.title
     logger.info("已启动并连接新的 Edge 实例")
-    return page
+    return browser
 
 
 def iterate_api(file_path):
@@ -531,7 +531,8 @@ def iterate_api(file_path):
     :param file_path: API文件路径
     """
 
-    page = connect_or_launch_browser()
+    browser = connect_or_launch_browser()
+    page = browser.latest_tab
 
     try:
         page.get(BAIDU_URL)
@@ -598,7 +599,7 @@ def iterate_api(file_path):
                     vf.flush()
                     visited_urls.add(url)
 
-                process_tab(page, url, success_counter, total_len)
+                process_tab(browser, url, success_counter, total_len)
                 if DEBUG_MODE:
                     # 调试模式默认只检查一个页面，避免误触发大量 API 请求。
                     break
