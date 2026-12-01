@@ -305,7 +305,7 @@ def generate_message(config, full_context):
     
     return f"{greeting}{title}，{relative}{TEL_NAME}{situation}，{contact_method}。"
 
-def process_tab(browser:Chromium, url:str, success_counter:Counter, total_len):
+def process_tab(browser:Chromium, url:str, success_counter:Counter, total_len, preview_tab=None):
     """
     处理网页标签函数，增加上下文检测逻辑
     :param page: ChromiumPage对象，用于管理和操作浏览器标签页
@@ -322,7 +322,11 @@ def process_tab(browser:Chromium, url:str, success_counter:Counter, total_len):
         # tid = page.new_tab(url)
         # tab = page.get_tab(tid)
         url = url.strip()
-        tab = browser.new_tab(url)
+        if preview_tab is not None:
+            tab = preview_tab
+            tab.get(url)
+        else:
+            tab = browser.new_tab(url)
         tab.wait.load_start(timeout=5)
         if STOP_EVENT.is_set():
             return
@@ -433,9 +437,9 @@ def process_tab(browser:Chromium, url:str, success_counter:Counter, total_len):
     except Exception as e:
         logger.error(f"发生错误: {e}")
     finally:
-        if tab:
-            time.sleep(2)  # 增加延迟，确保消息发送成功
-            # page.close_tabs(tabs_or_ids=tab)
+        if tab and preview_tab is None:
+            time.sleep(2)  # 增加延迟，确保页面处理完成
+            # 非预览模式仍按原逻辑关闭本次创建的标签页
             tab.close()
             if tab_title and sent_message:
                 success_counter.update([tab_title])
@@ -599,7 +603,10 @@ def iterate_api(file_path):
                     vf.flush()
                     visited_urls.add(url)
 
-                process_tab(browser, url, success_counter, total_len)
+                process_tab(
+                    browser, url, success_counter, total_len,
+                    preview_tab=page if DEBUG_MODE else None
+                )
                 if DEBUG_MODE:
                     # 调试模式默认只检查一个页面，避免误触发大量 API 请求。
                     break
