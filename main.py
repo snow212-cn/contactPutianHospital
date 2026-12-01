@@ -445,17 +445,57 @@ def process_tab(browser:Chromium, url:str, success_counter:Counter, total_len, p
                 success_counter.update([tab_title])
                 logger.info(f"已留言, {len(success_counter)}/{total_len}, 标题:{tab_title}, url: {url}\n")
 
+def _normalize_debugger_address(address):
+    """将 HTTP 调试地址规范化为 DrissionPage 旧版使用的 host:port 格式。"""
+    address = (address or '').strip()
+    if not address:
+        return ''
+    if address.startswith(('ws://', 'wss://')):
+        return address
+    parsed = urlparse(address if '://' in address else f'http://{address}')
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        raise ValueError(f"不支持的浏览器调试地址：{address}")
+    return parsed.netloc
+
+
+def _validate_browser_connection(browser):
+    """验证连接对象可用，但不主动创建新标签页。"""
+    _ = browser.latest_tab
+    return browser
+
+
 def connect_or_launch_browser():
     """
-    优先通过 Edge 的 DevToolsActivePort 接管已启动的浏览器；
-    接管不可用时，按原有配置启动一个新的浏览器实例。
+    按顺序接管现有浏览器：
+    1. 配置中显式指定的 WS 地址；
+    2. 配置中显式指定的 HTTP 调试地址（DrissionPage 旧式 host:port 接口）；
+    3. DevToolsActivePort 文件中的 WS 地址；
+    4. 标准 /json/version 返回的 WS 地址。
+    全部失败后仅启动一次新实例，保留原有 fallback。
     """
     chrome_config = config.get('browser', {}).get('chrome_options', {})
+    configured_address = chrome_config.get(
+        'debugger_address',
+        config.get('browser', {}).get('debugger_address', '127.0.0.1:9222')
+    )
     user_data_dir = chrome_config.get('user_data_dir')
-    default_port = 9222
+    candidates = []
 
-    # Edge/Chromium 在用户数据目录下写入的调试端口文件，
-    # 第一行是端口，第二行是 /devtools/browser/... WebSocket 路径。
+    # 显式 WS 地址必须按 WS 协议传入；HTTP 地址则走 DrissionPage 的旧式 HTTP 入口。
+    if configured_address:
+        configured_address = str(configured_address).strip()
+        if configured_address.startswith(('ws://', 'wss://')):
+            candidates.append(('WebSocket 配置地址', configured_address))
+        else:
+            try:
+                candidates.append((
+                    'HTTP 兼容地址',
+                    _normalize_debugger_address(configured_address)
+                ))
+            except ValueError as e:
+                logger.warning('%s', e)
+
+    # 自动发现 Edge/Chromium 生成的 DevToolsActivePort。
     if user_data_dir:
         active_port_file = os.path.join(
             os.path.expandvars(os.path.expanduser(user_data_dir)),
@@ -464,63 +504,57 @@ def connect_or_launch_browser():
         try:
             with open(active_port_file, 'r', encoding='utf-8') as active_file:
                 active_lines = [line.strip() for line in active_file if line.strip()]
-
             if len(active_lines) >= 2:
                 active_port = int(active_lines[0])
                 websocket_path = active_lines[1]
                 if websocket_path.startswith('/devtools/browser/'):
-                    websocket_url = f'ws://127.0.0.1:{active_port}{websocket_path}'
-                    browser = Chromium(addr_or_opts=websocket_url)
-                    _ = browser.latest_tab.title
-                    logger.info(
-                        "成功通过 DevToolsActivePort 接管已启动的浏览器 (%s)",
-                        websocket_url
-                    )
-                    return browser
-                logger.warning(
-                    "DevToolsActivePort 中的 WebSocket 路径格式不正确：%s",
-                    websocket_path
-                )
+                    candidates.append((
+                        'DevToolsActivePort WS',
+                        f'ws://127.0.0.1:{active_port}{websocket_path}'
+                    ))
+                else:
+                    logger.warning('DevToolsActivePort 中的 WS 路径格式不正确：%s', websocket_path)
             else:
-                logger.warning(
-                    "DevToolsActivePort 文件内容不完整：%s",
-                    active_port_file
-                )
+                logger.warning('DevToolsActivePort 文件内容不完整：%s', active_port_file)
         except FileNotFoundError:
-            logger.info("未找到 DevToolsActivePort 文件：%s", active_port_file)
-        except Exception as e:
-            logger.warning("通过 DevToolsActivePort 接管浏览器失败：%s", e)
+            logger.info('未找到 DevToolsActivePort 文件：%s', active_port_file)
+        except (OSError, ValueError) as e:
+            logger.warning('读取 DevToolsActivePort 失败：%s', e)
 
-    # 兼容标准 DevTools HTTP 接口可用、但没有 DevToolsActivePort 文件的情况。
+    # 标准 HTTP discovery 是额外兜底；不把 HTTP URL 误传为 WS URL。
     try:
+        http_address = _normalize_debugger_address(configured_address or '127.0.0.1:9222')
         response = requests.get(
-            f'http://127.0.0.1:{default_port}/json/version',
+            f'http://{http_address}/json/version',
             timeout=(2, 3),
             proxies={"http": "", "https": ""}
         )
         response.raise_for_status()
         websocket_url = response.json().get('webSocketDebuggerUrl')
         if websocket_url:
-            browser = Chromium(addr_or_opts=websocket_url)
-            _ = browser.latest_tab.title
-            logger.info(
-                "成功通过 DevTools HTTP 接口接管已启动的浏览器 (%s)",
-                websocket_url
-            )
-            return browser
-        logger.warning("DevTools 接口响应中没有 webSocketDebuggerUrl")
+            candidates.append(('HTTP discovery 得到的 WS', websocket_url))
     except Exception as e:
-        logger.info(
-            "未能通过标准 DevTools 接口接管浏览器 (127.0.0.1:%s)：%s",
-            default_port, e
-        )
+        logger.info('HTTP discovery 未取得 WS 地址：%s', e)
 
-    # 保留原有回退意图：连接现有浏览器失败后，启动一个新实例。
-    # auto_port 的作用仅限于这个新实例，不参与上面的接管过程。
-    logger.info("现有浏览器接管失败，按原配置启动新的 Edge 实例...")
+    # 去重后逐一尝试，任何一种协议成功即停止，不重复创建浏览器对象。
+    attempted = set()
+    for source, address in candidates:
+        if not address or address in attempted:
+            continue
+        attempted.add(address)
+        try:
+            browser = Chromium(addr_or_opts=address)
+            _validate_browser_connection(browser)
+            logger.info('成功接管已启动的浏览器 | 方式:%s | 地址:%s', source, address)
+            return browser
+        except Exception as e:
+            logger.warning('浏览器接管失败 | 方式:%s | 地址:%s | 错误:%s', source, address, e)
+
+    # 保留原有回退行为：所有接管方式失败后，只启动一次新实例。
+    logger.info('现有浏览器接管失败，按原配置启动新的 Edge 实例...')
     browser = Chromium(addr_or_opts=co)
-    _ = browser.latest_tab.title
-    logger.info("已启动并连接新的 Edge 实例")
+    _validate_browser_connection(browser)
+    logger.info('已启动并连接新的 Edge 实例')
     return browser
 
 
