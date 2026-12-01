@@ -48,16 +48,32 @@ except Exception:
 with open('config.yaml', 'r', encoding='utf-8') as config_file:
     config = yaml.safe_load(config_file)
 
-# 关闭单例标签页对象模式
+# 浏览器启动配置
+chrome_config = config.get('browser', {}).get('chrome_options', {})
+USER_DATA_DIR = str(chrome_config.get('user_data_dir') or '').strip()
+USER_DATA_DIR = os.path.expandvars(os.path.expanduser(USER_DATA_DIR)) if USER_DATA_DIR else ''
+PROFILE_DIRECTORY = str(chrome_config.get('profile_directory') or '').strip()
 
-# http://g1879.gitee.io/drissionpagedocs/ChromiumPage/browser_options/
+# auto_port() 会自动分配端口和独立用户目录，与显式 set_user_data_path() 的目标冲突。配置了用户目录时必须关闭 auto_port。
+use_auto_port = bool(chrome_config.get('auto_port', False)) and not bool(USER_DATA_DIR)
 co = (ChromiumOptions()
-.no_imgs(config['browser']['chrome_options']['no_imgs'])  # 加载图片
-.headless(config['browser']['chrome_options']['headless'])  # 有界面模式
-.auto_port(config['browser']['chrome_options']['auto_port'])  # 自动获取端口
-# .set_proxy("xxxxx")
-.set_user_agent(UserAgent().random)  # 随机UserAgent
-.set_browser_path(config['browser']['chrome_options']['browser_path']))  # 修正浏览器路径设置方法
+.no_imgs(chrome_config.get('no_imgs', False))
+.headless(chrome_config.get('headless', False))
+.auto_port(use_auto_port)
+.set_user_agent(UserAgent().random)
+.set_browser_path(chrome_config.get('browser_path', '')))
+
+if USER_DATA_DIR:
+    if '<' in USER_DATA_DIR or '>' in USER_DATA_DIR or '%' in USER_DATA_DIR:
+        raise ValueError(
+            'browser.chrome_options.user_data_dir 尚未正确配置：请填写实际用户数据目录，'
+            '或使用可展开的环境变量路径。'
+        )
+    co.set_user_data_path(USER_DATA_DIR)
+    logger.info('备用浏览器将使用用户数据目录：%s', USER_DATA_DIR)
+
+if PROFILE_DIRECTORY:
+    co.set_argument(f'--profile-directory={PROFILE_DIRECTORY}')
 
 BAIDU_URL = config['browser']['baidu_url']
 TEL_NUMBER = config['browser']['tel_number']  # 手机号码
@@ -478,7 +494,7 @@ def connect_or_launch_browser():
         'debugger_address',
         config.get('browser', {}).get('debugger_address', '127.0.0.1:9222')
     )
-    user_data_dir = chrome_config.get('user_data_dir')
+    user_data_dir = USER_DATA_DIR
     candidates = []
 
     # 显式 WS 地址必须按 WS 协议传入；HTTP 地址则走 DrissionPage 的旧式 HTTP 入口。
@@ -521,12 +537,12 @@ def connect_or_launch_browser():
         except (OSError, ValueError) as e:
             logger.warning('读取 DevToolsActivePort 失败：%s', e)
 
-    # 标准 HTTP discovery 是额外兜底；不把 HTTP URL 误传为 WS URL。
+    # 标准 HTTP discovery；不把 HTTP URL 误传为 WS URL。
     try:
         http_address = _normalize_debugger_address(configured_address or '127.0.0.1:9222')
         response = requests.get(
             f'http://{http_address}/json/version',
-            timeout=(2, 3),
+            timeout=(2, 2),
             proxies={"http": "", "https": ""}
         )
         response.raise_for_status()
@@ -550,10 +566,9 @@ def connect_or_launch_browser():
         except Exception as e:
             logger.warning('浏览器接管失败 | 方式:%s | 地址:%s | 错误:%s', source, address, e)
 
-    # 保留原有回退行为：所有接管方式失败后，只启动一次新实例。
-    logger.info('现有浏览器接管失败，按原配置启动新的 Edge 实例...')
-    # fallback 专用自动化实例不加载浏览器扩展，避免扩展首次运行/推广页面
-    # 在启动时批量弹出；已接管的用户浏览器不受此参数影响。
+    # 保留回退行为：所有接管方式失败后启动一次新实例。
+    logger.info('现有浏览器接管失败，按配置启动新的 Chromium 浏览器实例...')
+    # fallback 专用自动化实例不加载浏览器扩展，避免扩展首次运行/推广页面在启动时大量弹出。
     co.set_argument('--disable-extensions')
     co.set_argument('--no-first-run')
     co.set_argument('--no-default-browser-check')
