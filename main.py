@@ -552,6 +552,11 @@ def connect_or_launch_browser():
 
     # 保留原有回退行为：所有接管方式失败后，只启动一次新实例。
     logger.info('现有浏览器接管失败，按原配置启动新的 Edge 实例...')
+    # fallback 专用自动化实例不加载浏览器扩展，避免扩展首次运行/推广页面
+    # 在启动时批量弹出；已接管的用户浏览器不受此参数影响。
+    co.set_argument('--disable-extensions')
+    co.set_argument('--no-first-run')
+    co.set_argument('--no-default-browser-check')
     browser = Chromium(addr_or_opts=co)
     _validate_browser_connection(browser)
     logger.info('已启动并连接新的 Edge 实例')
