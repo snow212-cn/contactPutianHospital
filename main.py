@@ -519,7 +519,7 @@ def _is_windows_edge_using_user_data(user_data_dir):
                 continue
 
             match = re.search(
-                r'--user-data-dir(?:=|\\s+)(?:"([^"]+)"|(\\S+))',
+                r'--user-data-dir(?:=|\s+)(?:"([^"]+)"|(\S+))',
                 command_line,
                 re.IGNORECASE
             )
@@ -675,7 +675,7 @@ def connect_or_launch_browser():
             browser = Chromium(addr_or_opts=http_ws_address)
             _validate_browser_connection(browser)
             logger.info(
-                '成功接管已启动的浏览器 | 方式:HTTP discovery WS | 总耗时:%.2fs',
+                '成功接管已启动浏览器 | 方式:HTTP discovery WS | 总耗时:%.2fs',
                 time.perf_counter() - attempt_started
             )
             return browser
@@ -685,32 +685,28 @@ def connect_or_launch_browser():
                 http_ws_address, time.perf_counter() - attempt_started, e
             )
 
-    # 仅当 HTTP 端点确实提供标准 DevTools JSON 时，才调用旧版 host:port 接口。
-    # 对 404/非 JSON 服务直接跳过，避免触发 DrissionPage 内部约 30 秒轮询。
+    # 仅当 HTTP 端点提供标准 DevTools JSON 时，才调用旧版 host:port 接口。
+    # 跳过 404/非JSON 服务，避免触发 DrissionPage 内部 30 秒轮询。
     if legacy_http_address and http_probe_valid:
         attempt_started = time.perf_counter()
         try:
-            logger.info('开始旧版 HTTP 兼容接管 | 地址:%s', legacy_http_address)
+            logger.info('开始 HTTP 兼容接管 | 地址:%s', legacy_http_address)
             browser = Chromium(addr_or_opts=legacy_http_address)
             _validate_browser_connection(browser)
             logger.info(
-                '成功接管已启动的浏览器 | 方式:HTTP 兼容地址 | 总耗时:%.2fs',
+                '成功接管已启动的浏览器 | 方式:HTTP 兼容地址 | 耗时:%.2fs',
                 time.perf_counter() - attempt_started
             )
             return browser
         except Exception as e:
-            logger.warning(
-                '旧版 HTTP 接管失败 | 地址:%s | 耗时:%.2fs | 错误:%s',
-                legacy_http_address, time.perf_counter() - attempt_started, e
-            )
+            logger.warning('HTTP 接管失败 | 地址:%s | 耗时:%.2fs | 错误:%s', legacy_http_address, time.perf_counter() - attempt_started, e)
 
     # 不能在仍被 Edge 占用的同一用户数据目录上启动第二个实例。
-    # Edge 会把新启动请求交给已有进程，后者通常不会接管新调试端口，
-    # DrissionPage 随后等待 browser_connect_timeout（默认 30 秒）并报连接失败。
+    # Edge 会把新启动请求交给已有进程，后者不会接管新调试端口，DrissionPage 随后等待 browser_connect_timeout（默认 30 秒）并报连接失败。
     if USER_DATA_DIR and _is_windows_edge_using_user_data(USER_DATA_DIR):
         raise RuntimeError(
             '无法启动备用 Edge：配置的用户数据目录被运行中的 msedge.exe 占用。'
-            '同一 Edge 用户数据目录不能供两个浏览器进程使用。'
+            '同一用户数据目录不能供两个浏览器进程使用。'
             f' 用户数据目录：{USER_DATA_DIR}'
         )
 
