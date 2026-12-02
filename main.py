@@ -1,4 +1,4 @@
-import time, random, yaml, requests, logging, re, os, signal, threading
+import time, random, yaml, requests, logging, re, os, signal, threading, subprocess
 from datetime import datetime
 from collections import Counter
 from urllib.parse import urlparse, parse_qs
@@ -51,7 +51,7 @@ with open('config.yaml', 'r', encoding='utf-8') as config_file:
 # 浏览器启动配置
 chrome_config = config.get('browser', {}).get('chrome_options', {})
 USER_DATA_DIR = str(chrome_config.get('user_data_dir') or '').strip()
-USER_DATA_DIR = os.path.expandvars(os.path.expanduser(USER_DATA_DIR)) if USER_DATA_DIR else ''
+USER_DATA_DIR = os.path.normpath(os.path.abspath(os.path.expandvars(os.path.expanduser(USER_DATA_DIR)))) if USER_DATA_DIR else ''
 PROFILE_DIRECTORY = str(chrome_config.get('profile_directory') or '').strip()
 
 # auto_port() 会自动分配端口和独立用户目录，与显式 set_user_data_path() 的目标冲突。配置了用户目录时必须关闭 auto_port。
@@ -480,6 +480,35 @@ def _validate_browser_connection(browser):
     return browser
 
 
+def _is_windows_edge_using_user_data(user_data_dir):
+    """
+    判断指定 Edge 用户数据目录是否仍被 Edge 进程占用。
+    Windows Chromium 会在用户数据目录创建 SingletonLock；
+    同时检查 msedge.exe，避免把残留锁文件单独当成正在运行。
+    """
+    if os.name != 'nt' or not user_data_dir:
+        return False
+
+    singleton_lock = os.path.join(user_data_dir, 'SingletonLock')
+    if not os.path.lexists(singleton_lock):
+        return False
+
+    try:
+        result = subprocess.run(
+            ['tasklist', '/FI', 'IMAGENAME eq msedge.exe', '/NH'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        )
+        output = (result.stdout or '') + (result.stderr or '')
+        return 'msedge.exe' in output.lower()
+    except Exception as e:
+        logger.warning('检查 Edge 用户目录占用状态失败：%s', e)
+        # 无法确认时采取保守策略，避免对正在使用的用户目录启动第二个实例。
+        return True
+
+
 def _find_free_local_port():
     """取得当前可绑定的本机临时端口，供备用浏览器启动使用。"""
     import socket
@@ -628,8 +657,18 @@ def connect_or_launch_browser():
                 legacy_http_address, time.perf_counter() - attempt_started, e
             )
 
+    # 不能在仍被 Edge 占用的同一用户数据目录上启动第二个实例。
+    # Edge 会把新启动请求交给已有进程，后者通常不会接管新调试端口，
+    # DrissionPage 随后等待 browser_connect_timeout（默认 30 秒）并报连接失败。
+    if USER_DATA_DIR and _is_windows_edge_using_user_data(USER_DATA_DIR):
+        raise RuntimeError(
+            '无法启动备用 Edge：配置的用户数据目录被运行中的 msedge.exe 占用。'
+            '同一 Edge 用户数据目录不能供两个浏览器进程使用。'
+            f' 用户数据目录：{USER_DATA_DIR}'
+        )
+
     # 所有接管方式失败后启动备用浏览器。显式指定合法的 host:port，
-    # 不继承 DrissionPage 全局 configs.ini 中可能存在的残缺 address。
+    # 不继承 DrissionPage 全局 configs.ini 中存在的残缺 address。
     if use_auto_port:
         fallback_port = 'auto'
     else:
