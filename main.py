@@ -630,8 +630,11 @@ def connect_or_launch_browser():
 
     # 所有接管方式失败后启动备用浏览器。显式指定合法的 host:port，
     # 不继承 DrissionPage 全局 configs.ini 中可能存在的残缺 address。
-    fallback_port = _find_free_local_port()
-    co.set_local_port(fallback_port)
+    if use_auto_port:
+        fallback_port = 'auto'
+    else:
+        fallback_port = _find_free_local_port()
+        co.set_local_port(fallback_port)
     co.set_argument('--disable-extensions')
     co.set_argument('--no-first-run')
     co.set_argument('--no-default-browser-check')
