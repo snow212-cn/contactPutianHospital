@@ -482,32 +482,79 @@ def _validate_browser_connection(browser):
 
 def _is_windows_edge_using_user_data(user_data_dir):
     """
-    判断指定 Edge 用户数据目录是否仍被 Edge 进程占用。
-    Windows Chromium 会在用户数据目录创建 SingletonLock；
-    同时检查 msedge.exe，避免把残留锁文件单独当成正在运行。
+    检查目标 Edge user-data-dir 是否被现有 Edge 进程占用。
+    不能只依赖 SingletonLock：Windows 上该文件并非可靠的唯一判据。
+    对默认 Edge 用户目录，未显式指定 --user-data-dir 的 msedge.exe
+    也视为正在使用该目录。
     """
     if os.name != 'nt' or not user_data_dir:
         return False
 
-    singleton_lock = os.path.join(user_data_dir, 'SingletonLock')
-    if not os.path.lexists(singleton_lock):
-        return False
+    target_dir = os.path.normcase(os.path.normpath(os.path.abspath(user_data_dir)))
+    default_dir = os.path.normcase(os.path.normpath(os.path.join(
+        os.environ.get('LOCALAPPDATA', ''),
+        'Microsoft', 'Edge', 'User Data'
+    )))
+    is_default_dir = bool(os.environ.get('LOCALAPPDATA')) and target_dir == default_dir
 
     try:
+        script = (
+            "$items = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\"; "
+            "foreach ($item in $items) { "
+            "if ($item.CommandLine) { $item.CommandLine } else { '<NO_COMMAND_LINE>' } }"
+        )
         result = subprocess.run(
-            ['tasklist', '/FI', 'IMAGENAME eq msedge.exe', '/NH'],
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=8,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         )
-        output = (result.stdout or '') + (result.stderr or '')
-        return 'msedge.exe' in output.lower()
-    except Exception as e:
-        logger.warning('检查 Edge 用户目录占用状态失败：%s', e)
-        # 无法确认时采取保守策略，避免对正在使用的用户目录启动第二个实例。
-        return True
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or '').strip() or 'PowerShell 查询进程失败')
 
+        for command_line in (result.stdout or '').splitlines():
+            command_line = command_line.strip()
+            if not command_line:
+                continue
+
+            match = re.search(
+                r'--user-data-dir(?:=|\\s+)(?:"([^"]+)"|(\\S+))',
+                command_line,
+                re.IGNORECASE
+            )
+            if match:
+                process_dir = match.group(1) or match.group(2)
+                process_dir = os.path.normcase(os.path.normpath(os.path.abspath(
+                    os.path.expandvars(process_dir.strip('"'))
+                )))
+                if process_dir == target_dir:
+                    return True
+            elif is_default_dir:
+                # 未显式指定用户目录的 Edge 进程使用默认 User Data。
+                return True
+            elif command_line == '<NO_COMMAND_LINE>' and is_default_dir:
+                return True
+
+        return False
+
+    except Exception as e:
+        logger.warning('无法精确查询 Edge 进程的用户目录参数：%s', e)
+        # 查询能力不可用时采用保守策略：若存在 Edge 进程且目标是默认目录，
+        # 就不尝试启动第二个实例，避免 DrissionPage 再等待 30 秒后失败。
+        if is_default_dir:
+            try:
+                result = subprocess.run(
+                    ['tasklist', '/FI', 'IMAGENAME eq msedge.exe', '/NH'],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                )
+                return 'msedge.exe' in ((result.stdout or '') + (result.stderr or '')).lower()
+            except Exception:
+                return True
+        return True
 
 def _find_free_local_port():
     """取得当前可绑定的本机临时端口，供备用浏览器启动使用。"""
