@@ -56,7 +56,7 @@ PROFILE_DIRECTORY = str(chrome_config.get('profile_directory') or '').strip()
 
 # auto_port() 会自动分配端口和独立用户目录，与显式 set_user_data_path() 的目标冲突。配置了用户目录时必须关闭 auto_port。
 use_auto_port = bool(chrome_config.get('auto_port', False)) and not bool(USER_DATA_DIR)
-co = (ChromiumOptions()
+co = (ChromiumOptions(read_file=False)
 .no_imgs(chrome_config.get('no_imgs', False))
 .headless(chrome_config.get('headless', False))
 .auto_port(use_auto_port)
@@ -480,14 +480,19 @@ def _validate_browser_connection(browser):
     return browser
 
 
+def _find_free_local_port():
+    """取得当前可绑定的本机临时端口，供备用浏览器启动使用。"""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
 def connect_or_launch_browser():
     """
-    按低延迟顺序接管现有浏览器：
-    1. 显式配置的 WS 地址；
-    2. DevToolsActivePort 文件中的 WS 地址；
-    3. 旧版 DrissionPage HTTP host:port 接口；
-    4. 标准 /json/version HTTP discovery 得到的 WS 地址。
-    只有前述接管方式均失败时，才启动一次备用浏览器。
+    优先使用已知 WS 地址接管浏览器。
+    旧版 HTTP 接管保留，但先用短超时探测 /json/version；
+    若端点明确返回 404/无效响应，不再让 DrissionPage 对同一端口轮询 30 秒。
     """
     chrome_config = config.get('browser', {}).get('chrome_options', {})
     configured_address = chrome_config.get(
@@ -495,13 +500,13 @@ def connect_or_launch_browser():
         config.get('browser', {}).get('debugger_address', '127.0.0.1:9222')
     )
     configured_address = str(configured_address or '').strip()
-    candidates = []
 
-    # 显式 WS 地址优先；HTTP 地址暂存，避免先触发 DrissionPage 旧接口的长等待。
     legacy_http_address = ''
+    ws_candidates = []
+
     if configured_address:
         if configured_address.startswith(('ws://', 'wss://')):
-            candidates.append(('WebSocket 配置地址', configured_address))
+            ws_candidates.append(('WebSocket 配置地址', configured_address))
             parsed_ws = urlparse(configured_address)
             if parsed_ws.hostname and parsed_ws.port:
                 legacy_http_address = f'{parsed_ws.hostname}:{parsed_ws.port}'
@@ -511,8 +516,7 @@ def connect_or_launch_browser():
             except ValueError as e:
                 logger.warning('%s', e)
 
-    # DevToolsActivePort 通常位于 user-data-dir 根目录。
-    # 它直接提供浏览器 WS 路径，不需要先请求可能被 Edge/代理返回 404 的 /json/version。
+    # DevToolsActivePort 提供的 WS 地址优先于 HTTP 兼容入口。
     if USER_DATA_DIR:
         active_port_file = os.path.join(USER_DATA_DIR, 'DevToolsActivePort')
         try:
@@ -522,9 +526,10 @@ def connect_or_launch_browser():
                 active_port = int(active_lines[0])
                 websocket_path = active_lines[1]
                 if websocket_path.startswith('/devtools/browser/'):
-                    active_ws = f'ws://127.0.0.1:{active_port}{websocket_path}'
-                    if active_ws not in [address for _, address in candidates]:
-                        candidates.append(('DevToolsActivePort WS', active_ws))
+                    ws_candidates.append((
+                        'DevToolsActivePort WS',
+                        f'ws://127.0.0.1:{active_port}{websocket_path}'
+                    ))
                 else:
                     logger.warning('DevToolsActivePort 中的 WS 路径格式不正确：%s', websocket_path)
             else:
@@ -534,50 +539,87 @@ def connect_or_launch_browser():
         except (OSError, ValueError) as e:
             logger.warning('读取 DevToolsActivePort 失败：%s', e)
 
-    # 先尝试所有已知 WS 地址。每个阶段分别记录耗时，定位连接构造与可用性验证的瓶颈。
     attempted = set()
-    for source, address in candidates:
+    for source, address in ws_candidates:
         if not address or address in attempted:
             continue
         attempted.add(address)
         attempt_started = time.perf_counter()
-        browser = None
         try:
             logger.info('开始浏览器接管 | 方式:%s | 地址:%s', source, address)
             connect_started = time.perf_counter()
             browser = Chromium(addr_or_opts=address)
-            connect_elapsed = time.perf_counter() - connect_started
             logger.info(
-                '浏览器连接对象创建完成 | 方式:%s | 耗时:%.2fs',
-                source, connect_elapsed
+                '浏览器连接对象创建耗时 | 方式:%s | %.2fs',
+                source, time.perf_counter() - connect_started
             )
-
             validate_started = time.perf_counter()
             _validate_browser_connection(browser)
-            validate_elapsed = time.perf_counter() - validate_started
             logger.info(
-                '浏览器连接验证完成 | 方式:%s | 耗时:%.2fs | 总耗时:%.2fs',
-                source, validate_elapsed, time.perf_counter() - attempt_started
+                '浏览器连接验证耗时 | 方式:%s | %.2fs | 总耗时:%.2fs',
+                source, time.perf_counter() - validate_started,
+                time.perf_counter() - attempt_started
             )
             logger.info('成功接管已启动的浏览器 | 方式:%s | 地址:%s', source, address)
             return browser
         except Exception as e:
             logger.warning(
-                '浏览器接管失败 | 方式:%s | 地址:%s | 耗时:%.2fs | 错误:%s',
+                '浏览器 WS 接管失败 | 方式:%s | 地址:%s | 耗时:%.2fs | 错误:%s',
                 source, address, time.perf_counter() - attempt_started, e
             )
 
-    # 旧式 HTTP 接口保留兼容，但放在 WS 尝试之后。
-    # 旧接口在连接失败时可能经历 DrissionPage 内部等待，因此不能抢在已知 WS 地址前执行。
-    if legacy_http_address and legacy_http_address not in attempted:
+    # 对 HTTP 入口先做短超时探测。DrissionPage 旧接口在端口占用但
+    # /json/version 不可用时，会在内部持续轮询，导致约 30 秒等待。
+    http_ws_address = ''
+    http_probe_valid = False
+    if legacy_http_address:
+        try:
+            probe_started = time.perf_counter()
+            response = requests.get(
+                f'http://{legacy_http_address}/json/version',
+                timeout=(1, 1),
+                proxies={"http": "", "https": ""}
+            )
+            response.raise_for_status()
+            payload = response.json()
+            http_ws_address = payload.get('webSocketDebuggerUrl') or ''
+            http_probe_valid = bool(http_ws_address)
+            logger.info(
+                'HTTP 调试端点探测完成 | 有效:%s | 耗时:%.2fs',
+                http_probe_valid, time.perf_counter() - probe_started
+            )
+        except Exception as e:
+            logger.info('HTTP 调试端点探测失败，跳过旧版 HTTP 接管：%s', e)
+
+    # 标准 discovery 得到的 WS 也走 WS 接口，不让 HTTP 旧接口先阻塞。
+    if http_ws_address and http_ws_address not in attempted:
         attempt_started = time.perf_counter()
         try:
-            logger.info('开始旧版 HTTP 接管 | 地址:%s', legacy_http_address)
+            logger.info('开始 HTTP discovery WS 接管 | 地址:%s', http_ws_address)
+            browser = Chromium(addr_or_opts=http_ws_address)
+            _validate_browser_connection(browser)
+            logger.info(
+                '成功接管已启动的浏览器 | 方式:HTTP discovery WS | 总耗时:%.2fs',
+                time.perf_counter() - attempt_started
+            )
+            return browser
+        except Exception as e:
+            logger.warning(
+                'HTTP discovery WS 接管失败 | 地址:%s | 耗时:%.2fs | 错误:%s',
+                http_ws_address, time.perf_counter() - attempt_started, e
+            )
+
+    # 仅当 HTTP 端点确实提供标准 DevTools JSON 时，才调用旧版 host:port 接口。
+    # 对 404/非 JSON 服务直接跳过，避免触发 DrissionPage 内部约 30 秒轮询。
+    if legacy_http_address and http_probe_valid:
+        attempt_started = time.perf_counter()
+        try:
+            logger.info('开始旧版 HTTP 兼容接管 | 地址:%s', legacy_http_address)
             browser = Chromium(addr_or_opts=legacy_http_address)
             _validate_browser_connection(browser)
             logger.info(
-                '成功接管已启动的浏览器 | 方式:HTTP 兼容地址 | 地址:%s | 总耗时:%.2fs',
-                legacy_http_address, time.perf_counter() - attempt_started
+                '成功接管已启动的浏览器 | 方式:HTTP 兼容地址 | 总耗时:%.2fs',
+                time.perf_counter() - attempt_started
             )
             return browser
         except Exception as e:
@@ -586,44 +628,28 @@ def connect_or_launch_browser():
                 legacy_http_address, time.perf_counter() - attempt_started, e
             )
 
-    # 标准 discovery 仅作为最后的接管备用；HTTP 404 不再阻塞前面的 WS 接管。
-    if legacy_http_address:
-        try:
-            response = requests.get(
-                f'http://{legacy_http_address}/json/version',
-                timeout=(2, 2),
-                proxies={"http": "", "https": ""}
-            )
-            response.raise_for_status()
-            websocket_url = response.json().get('webSocketDebuggerUrl')
-            if websocket_url and websocket_url not in attempted:
-                attempt_started = time.perf_counter()
-                try:
-                    logger.info('开始 HTTP discovery WS 接管 | 地址:%s', websocket_url)
-                    browser = Chromium(addr_or_opts=websocket_url)
-                    _validate_browser_connection(browser)
-                    logger.info(
-                        '成功接管已启动的浏览器 | 方式:HTTP discovery WS | 总耗时:%.2fs',
-                        time.perf_counter() - attempt_started
-                    )
-                    return browser
-                except Exception as e:
-                    logger.warning(
-                        'HTTP discovery WS 接管失败 | 地址:%s | 耗时:%.2fs | 错误:%s',
-                        websocket_url, time.perf_counter() - attempt_started, e
-                    )
-        except Exception as e:
-            logger.info('HTTP discovery 未取得 WS 地址（备用步骤）：%s', e)
-
-    # 所有接管方式失败后仅启动一次备用实例。
-    logger.info('现有浏览器接管失败，按配置启动新的 Chromium 浏览器实例...')
+    # 所有接管方式失败后启动备用浏览器。显式指定合法的 host:port，
+    # 不继承 DrissionPage 全局 configs.ini 中可能存在的残缺 address。
+    fallback_port = _find_free_local_port()
+    co.set_local_port(fallback_port)
     co.set_argument('--disable-extensions')
     co.set_argument('--no-first-run')
     co.set_argument('--no-default-browser-check')
+    logger.info(
+        '现有浏览器接管失败，准备启动备用 Chromium 实例 | 本地端口:%s | 用户目录:%s',
+        fallback_port, USER_DATA_DIR or '(DrissionPage 默认目录)'
+    )
     launch_started = time.perf_counter()
-    browser = Chromium(addr_or_opts=co)
-    _validate_browser_connection(browser)
-    logger.info('已启动并连接新的 Edge 实例 | 耗时:%.2fs', time.perf_counter() - launch_started)
+    try:
+        browser = Chromium(addr_or_opts=co)
+        _validate_browser_connection(browser)
+    except Exception:
+        logger.exception(
+            '备用浏览器启动失败 | 端口:%s | 用户目录:%s',
+            fallback_port, USER_DATA_DIR or '(DrissionPage 默认目录)'
+        )
+        raise
+    logger.info('备用浏览器启动并连接成功 | 耗时:%.2fs', time.perf_counter() - launch_started)
     return browser
 
 def iterate_api(file_path):
